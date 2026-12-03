@@ -193,7 +193,32 @@ run_one(Target, Data) when is_atom(Target), is_binary(Data) ->
     after
         60000 ->
             exit(Pid, kill),
+            ok = flush_run_one(Monitor, Pid),
             {error, timeout}
+    end.
+
+
+%% タイムアウト後に、再現プロセスの結果と DOWN を呼び出し元へ残さない。
+%%
+%% kill は非同期なので、結果メッセージと DOWN のどちらが先に届くかは決まらない。
+%% プロセスが NIF の中にいるとすぐには死なないため、待ちには上限を置く。
+-spec flush_run_one(reference(), pid()) -> ok.
+flush_run_one(Monitor, Pid) ->
+    receive
+        {run_one_result, _Result} ->
+            flush_run_one(Monitor, Pid);
+        {'DOWN', Monitor, process, Pid, _Reason} ->
+            ok
+    after
+        5000 ->
+            erlang:demonitor(Monitor, [flush]),
+            receive
+                {run_one_result, _Result} ->
+                    ok
+            after
+                0 ->
+                    ok
+            end
     end.
 
 
@@ -595,12 +620,17 @@ validate_extra_arg(Argument) ->
     end.
 
 
-%% -jobs / -workers は子プロセスを起動するため、埋め込みドライバーでは
-%% ハングする。extra_args 経由でも受け付けない。
+%% -jobs / -workers / -fork は子プロセスを起動するため、埋め込みドライバーでは
+%% ハングする。-timeout は Erlang 側の watchdog と競合する。
+%% extra_args 経由でも受け付けない。
 -spec validate_supported_extra_arg(binary()) -> binary().
 validate_supported_extra_arg(<<"-jobs", _/binary>> = Argument) ->
     erlang:error({invalid_option, {extra_args, Argument}});
 validate_supported_extra_arg(<<"-workers", _/binary>> = Argument) ->
+    erlang:error({invalid_option, {extra_args, Argument}});
+validate_supported_extra_arg(<<"-fork", _/binary>> = Argument) ->
+    erlang:error({invalid_option, {extra_args, Argument}});
+validate_supported_extra_arg(<<"-timeout", _/binary>> = Argument) ->
     erlang:error({invalid_option, {extra_args, Argument}});
 validate_supported_extra_arg(Argument) ->
     Argument.
@@ -957,7 +987,66 @@ worker_loop(Target,
             Initialized) ->
     receive
         {fuzz_input, Context, Generation, Data} ->
-            ok = ensure_worker_initialized(Target, FeedbackState, Initialized),
+            InitializedNow =
+                run_fuzz_input(Target,
+                               Watchdog,
+                               ArtifactDir,
+                               FeedbackState,
+                               CrashTable,
+                               OnCrash,
+                               HasReset,
+                               Initialized,
+                               Context,
+                               Generation,
+                               Data),
+            worker_loop(Target,
+                        Watchdog,
+                        ArtifactDir,
+                        FeedbackState,
+                        CrashTable,
+                        OnCrash,
+                        HasReset,
+                        InitializedNow);
+        stop ->
+            case Initialized of
+                true ->
+                    call_optional(Target, terminate, []);
+                false ->
+                    ok
+            end,
+            ok
+    end.
+
+
+%% 1 入力を評価し、次のループで使う初期化済みフラグを返す。
+%%
+%% init/0 が失敗した場合は、まだ初期化済みにしない。continue では次の入力で
+%% 再度 init/0 を試す。feedback 自体の失敗はカウンターを信頼できないため、
+%% on_crash に関係なく BEAM を終了する。
+-spec run_fuzz_input(module(),
+                     pid(),
+                     binary(),
+                     undefined | fuzzer_feedback:state(),
+                     ets:tid(),
+                     on_crash(),
+                     boolean(),
+                     boolean(),
+                     reference(),
+                     non_neg_integer(),
+                     binary()) -> boolean().
+run_fuzz_input(Target,
+               Watchdog,
+               ArtifactDir,
+               FeedbackState,
+               CrashTable,
+               OnCrash,
+               HasReset,
+               Initialized,
+               Context,
+               Generation,
+               Data) ->
+    case ensure_worker_initialized(Target, FeedbackState, Initialized) of
+        ok ->
             Watchdog ! {fuzz_start, Context, Generation, Data},
             Result = evaluate(Target, Data, FeedbackState, HasReset),
             case Result of
@@ -974,46 +1063,96 @@ worker_loop(Target,
                     ok = record_crash(CrashTable, ArtifactDir, Data, Report),
                     ok = reply(Context, Generation, crash, <<>>);
                 {crash, Report} ->
-                    ok = record_crash(CrashTable, ArtifactDir, Data, Report),
-                    % 同じ BEAM で継続できるよう、クラッシュ時もカウンターを
-                    % 0 に戻しておく。失敗しても元のクラッシュを優先する。
-                    ok = reset_feedback_quietly(FeedbackState),
-                    case OnCrash of
-                        continue ->
-                            ok = reply(Context, Generation, continue, <<>>),
-                            Watchdog ! {fuzz_done, Context, Generation};
-                        abort ->
-                            ok = reply(Context, Generation, crash, <<>>)
-                    end
+                    ok = deliver_target_crash(Watchdog,
+                                              ArtifactDir,
+                                              FeedbackState,
+                                              CrashTable,
+                                              OnCrash,
+                                              Context,
+                                              Generation,
+                                              Data,
+                                              Report)
             end,
-            worker_loop(Target,
-                        Watchdog,
-                        ArtifactDir,
-                        FeedbackState,
-                        CrashTable,
-                        OnCrash,
-                        HasReset,
-                        true);
-        stop ->
-            case Initialized of
-                true ->
-                    call_optional(Target, terminate, []);
-                false ->
-                    ok
-            end,
-            ok
+            true;
+        {crash, #{reason := {feedback_failure, _}} = Report} ->
+            ok = record_crash(CrashTable, ArtifactDir, Data, Report),
+            ok = reply(Context, Generation, crash, <<>>),
+            false;
+        {crash, Report} ->
+            ok = deliver_target_crash(Watchdog,
+                                      ArtifactDir,
+                                      FeedbackState,
+                                      CrashTable,
+                                      OnCrash,
+                                      Context,
+                                      Generation,
+                                      Data,
+                                      Report),
+            false
+    end.
+
+
+%% target のクラッシュを記録し、on_crash に従って NIF へ返す。
+-spec deliver_target_crash(pid(),
+                           binary(),
+                           undefined | fuzzer_feedback:state(),
+                           ets:tid(),
+                           on_crash(),
+                           reference(),
+                           non_neg_integer(),
+                           binary(),
+                           map()) -> ok.
+deliver_target_crash(Watchdog,
+                     ArtifactDir,
+                     FeedbackState,
+                     CrashTable,
+                     OnCrash,
+                     Context,
+                     Generation,
+                     Data,
+                     Report) ->
+    ok = record_crash(CrashTable, ArtifactDir, Data, Report),
+    % 同じ BEAM で継続できるよう、クラッシュ時もカウンターを 0 に戻しておく。
+    % 失敗しても元のクラッシュを優先する。
+    ok = reset_feedback_quietly(FeedbackState),
+    case OnCrash of
+        continue ->
+            ok = reply(Context, Generation, continue, <<>>),
+            Watchdog ! {fuzz_done, Context, Generation},
+            ok;
+        abort ->
+            ok = reply(Context, Generation, crash, <<>>)
     end.
 
 
 %% 最初の入力の直前に init/0 を呼び、init/0 のヒットをカウンターから除く。
+%%
+%% init/0 の例外はワーカーを落とさず、クラッシュレポートとして返す。
+%% カウンターリセットの失敗は feedback の故障として返す。
 -spec ensure_worker_initialized(module(),
                                 undefined | fuzzer_feedback:state(),
-                                boolean()) -> ok.
+                                boolean()) ->
+          ok | {crash, map()}.
 ensure_worker_initialized(_Target, _FeedbackState, true) ->
     ok;
 ensure_worker_initialized(Target, FeedbackState, false) ->
-    call_optional(Target, init, []),
-    reset_feedback_after_init(FeedbackState).
+    try call_optional(Target, init, []) of
+        _ ->
+            case reset_feedback(FeedbackState) of
+                ok ->
+                    ok;
+                {error, Reason} ->
+                    feedback_failure(Reason)
+            end
+    catch
+        Class:Reason:Stacktrace ->
+            Report =
+                #{
+                  reason => {init_failed, Class, Reason},
+                  stacktrace => Stacktrace
+                 },
+            {crash, crash_report(Report)}
+    end.
 
 
 %% fuzz target を呼び出し、例外を含めてクラッシュとして扱う。
@@ -1120,19 +1259,6 @@ maybe_reset_feedback(FeedbackState, true) ->
     reset_feedback(FeedbackState).
 
 
-%% init/0 が実行した分を、最初の入力の前に取り除く。
--spec reset_feedback_after_init(undefined | fuzzer_feedback:state()) -> ok.
-reset_feedback_after_init(undefined) ->
-    ok;
-reset_feedback_after_init(FeedbackState) ->
-    case reset_feedback(FeedbackState) of
-        ok ->
-            ok;
-        {error, Reason} ->
-            abort_feedback_failure(Reason)
-    end.
-
-
 %% フィードバック側の失敗は target のクラッシュと区別し、理由を stderr へ
 %% 同期的に書いてからクラッシュレポートにする。
 -spec reset_feedback(undefined | fuzzer_feedback:state()) ->
@@ -1182,12 +1308,6 @@ feedback_failure(Reason) ->
     {crash, ensure_crash_id(#{reason => {feedback_failure, Reason}})}.
 
 
--spec abort_feedback_failure(term()) -> no_return().
-abort_feedback_failure(Reason) ->
-    log_feedback_failure(Reason),
-    erlang:error({feedback_failure, Reason}).
-
-
 -spec log_feedback_failure(term()) -> ok.
 log_feedback_failure(Reason) ->
     io:format(standard_error, "fuzzer: feedback failure: ~p~n", [Reason]).
@@ -1211,7 +1331,7 @@ call_optional(Target, Function, Arguments) ->
 
 
 %% 入力の開始から終了までの時間を監視する。
-%% タイムアウトしたらワーカーを差し替え、継続モードでは fuzzing を続ける。
+%% タイムアウトしたら、古いワーカーの終了を待ってから新しいワーカーで続ける。
 -spec watchdog_init(pid(),
                     module(),
                     binary(),
@@ -1345,8 +1465,9 @@ spawn_worker(Target, Watchdog, ArtifactDir, FeedbackState, CrashTable, OnCrash) 
 
 %% タイムアウトした入力を記録し、必要ならワーカーを差し替える。
 %%
-%% NIF の timeout/4 がワーカーの差し替えとコールバックの継続を同時に行う。
-%% 差し替えに成功した場合だけ古いワーカーを kill する。
+%% timeout/4 は新しいワーカーへモニターを付け替えるが、libFuzzer は起こさない。
+%% 古いワーカーが終了してから finish_timeout/1 で次の入力を始める。
+%% 終了を待たずに次の入力を始めると、計測対象が 2 プロセスから同時に実行される。
 -spec handle_timeout(module(),
                      binary(),
                      non_neg_integer(),
@@ -1372,9 +1493,9 @@ handle_timeout(Target,
         timeout ->
             case OnCrash of
                 continue ->
-                    % 古いワーカーが計測対象を実行し続けてカウンターを汚さないよう、
-                    % レポートを書く前に kill する。
-                    exit(Worker, kill),
+                    % kill は非同期で、NIF の中では戻るまで効かない。
+                    % 終了を確認してからレポートを書き、その後に次の入力を始める。
+                    ok = kill_worker(Worker),
                     ok = record_crash(CrashTable,
                                       ArtifactDir,
                                       Data,
@@ -1382,6 +1503,7 @@ handle_timeout(Target,
                                         reason => timeout,
                                         timeout_ms => TimeoutMs
                                        }),
+                    ok = finish_timeout(Context),
                     NewWorker;
                 abort ->
                     % レポートを書いてから NIF のコールバックを起こす。
@@ -1411,6 +1533,20 @@ handle_timeout(Target,
             logger:error("Failed to handle input timeout: ~p",
                          [{Class, Reason, Stacktrace}]),
             exit({timeout_failure, Reason})
+    end.
+
+
+%% ワーカーを kill し、実際に終了するまで待つ。
+%%
+%% リンクは張らない。タイムアウトしたワーカーの終了理由を watchdog へ
+%% 伝播させないためである。
+-spec kill_worker(pid()) -> ok.
+kill_worker(Worker) ->
+    Monitor = erlang:monitor(process, Worker),
+    exit(Worker, kill),
+    receive
+        {'DOWN', Monitor, process, Worker, _Reason} ->
+            ok
     end.
 
 
@@ -1699,4 +1835,10 @@ timeout(_Context, _Generation, _NewWorker, _OnCrash) ->
 %% NIF 未ロード時のスタブ。実際の実装は c_src/fuzzer_nif.c にある。
 -spec abort_timeout(reference()) -> ok.
 abort_timeout(_Context) ->
+    erlang:nif_error(nif_library_not_loaded).
+
+
+%% NIF 未ロード時のスタブ。実際の実装は c_src/fuzzer_nif.c にある。
+-spec finish_timeout(reference()) -> ok.
+finish_timeout(_Context) ->
     erlang:nif_error(nif_library_not_loaded).

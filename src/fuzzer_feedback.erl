@@ -258,6 +258,7 @@ instrument_forms(Forms, clause, Base) ->
 %% 元の beam の compile_info から、コードの意味を変えるオプションだけを引き継ぐ。
 %% export_all や tuple_calls を落とすと、再コンパイル後のモジュールで
 %% 元は公開されていた関数が非公開になり、target が undef でクラッシュする。
+%% no_auto_import を落とすと、ローカル関数で隠していた BIF が呼ばれる。
 -spec compile_options(mode(), file:filename_all()) -> [compile:option()].
 compile_options(line, Beam) ->
     common_compile_options() ++ [line_coverage] ++ preserved_compile_options(Beam);
@@ -294,6 +295,10 @@ preserved_compile_options(Beam) ->
 keep_compile_option(export_all) ->
     true;
 keep_compile_option(tuple_calls) ->
+    true;
+keep_compile_option(no_auto_import) ->
+    true;
+keep_compile_option({no_auto_import, Imports}) when is_list(Imports) ->
     true;
 keep_compile_option({feature, _Feature, enable}) ->
     true;

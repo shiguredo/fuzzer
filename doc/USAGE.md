@@ -223,8 +223,8 @@ fuzzer:run(#{target => example_fuzz_target,
 未知のキーを渡すと `error({invalid_option, {unknown, Keys}})` になる。
 
 `extra_args` には libFuzzer の追加フラグを渡せる。
-ただし `-jobs` と `-workers` は埋め込みドライバーでは動かないため拒否される。
-`-timeout` を `extra_args` で指定すると Erlang の watchdog と競合する。入力タイムアウトには `timeout` オプションを使う。
+`-jobs`、`-workers`、`-fork` は子プロセスを起動するため拒否する。
+`-timeout` は Erlang の watchdog と競合するため拒否する。入力タイムアウトには `timeout` オプションを使う。
 
 ### クラッシュ後の継続
 
@@ -241,8 +241,9 @@ fuzzer:run(#{target => example_fuzz_target,
   レポートに残す。
 - `crash_id` は例外の種類、理由のタグ、`function_clause` のアリティ、OTP 外の最初の
   スタックトレースフレーム (行番号を含む) から作る。同じ関数の別の行で起きた
-  クラッシュは別のものとして残す。
-- タイムアウトした場合は、その入力のワーカーを kill して作り直し、fuzzing を続ける。
+  クラッシュは別のものとして残す。`init/0` と `reset/0` の失敗も、内側の例外と
+  フレームで区別する。
+- タイムアウトした場合は、その入力のワーカーが終了してから新しいワーカーで fuzzing を続ける。
 - タイムアウト以外の理由でワーカーが落ちた場合は、`continue` でも BEAM を abort する。
 - 終了時に、重複を除いたクラッシュの一覧を `crashes` キーで返す。
 - `rebar3_fuzzer` と `fuzzer_cli` は、`crashes` が空でなければ libFuzzer の終了コードが
@@ -357,7 +358,7 @@ $ rebar3 fuzzer \
 | `--repro <path>` | artifact を再実行する。fuzzing は行わない |
 | `--jobs <n>` | N 個の BEAM を並列起動し、終了後にコーパスと artifact をマージする |
 
-`--jobs` は `--runs` が 1 以上の場合だけ使える。
+`--jobs` は `--runs` または `--max-total-time` が 1 以上の場合だけ使える。
 `--workers` は未対応である。
 `--repro` は `--target` と一緒に指定する。
 
@@ -411,11 +412,16 @@ _build/fuzz/<target>/
 ### 並列実行 (--jobs)
 
 `--jobs N` は N 個の BEAM を並列起動する。
-各ジョブはベースディレクトリー配下の `corpus/job-N` と `artifacts/job-N` を使う。
+各ジョブの作業ディレクトリは、既定の fuzz ディレクトリ直下の `jobs/job-N/` である。
+コーパスディレクトリの中には作らない。libFuzzer はコーパスを再帰的に読むためである。
 ベースコーパスの通常ファイルは各ジョブへ複製され、終了後にベースのコーパスと artifact へマージされる。
+作業ディレクトリはマージ後に削除する。
 
-`--jobs` は `--runs` が 1 以上の場合だけ使える。
-`--runs 0` との組み合わせはエラーになる。
+以前の実行が `corpus/job-N` や `artifacts/job-N` を残している場合は、次回の fuzzing 開始時に
+中のファイルを親ディレクトリへ集めてから、そのディレクトリを削除する。
+
+`--jobs` は `--runs` または `--max-total-time` が 1 以上の場合だけ使える。
+どちらも無制限の組み合わせはエラーになる。
 
 ### 再現
 
@@ -588,7 +594,7 @@ Erlang の行番号を表示しない。実行中の `cov:` と `ft:` の数字�
 ### 節カバレッジの範囲
 
 `clause` モードは、関数、`case`、`if`、`receive`、`try`、`fun`、`maybe` の節の
-本体先頭を計測する。`receive` の `after` 本体も 1 個の分岐として計測する。
+本体先頭を計測する。`receive` と `try` の `after` 本体も 1 個の分岐として計測する。
 ガードの各条件や `andalso` / `orelse` の短絡評価は節単位では区別しない。
 行単位の違いが必要な場合は `line` を使う。
 
@@ -650,7 +656,7 @@ RTP と SDP の fuzzing を同時に実行する場合は、それぞれ別の B
 - `feedback` と `cover` を同時に指定していないか。
 - `feedback` の対象モジュールが `+debug_info` 付きでコンパイルされているか。
 - `corpus` と `artifacts` の保存先を意図したディレクトリーにしたか。
-- `--jobs` を使う場合に `--runs` が 1 以上か。
+- `--jobs` を使う場合に `--runs` または `--max-total-time` が 1 以上か。
 - クラッシュ時に artifact と `crash-<SHA-1>.report` を確認したか。
 
 ### クラッシュを再現するとき

@@ -23,6 +23,10 @@ continue_on_timeout_test_() ->
     {timeout, 30, fun continue_on_timeout/0}.
 
 
+continue_on_init_failure_test_() ->
+    {timeout, 30, fun continue_on_init_failure/0}.
+
+
 continue_multiple_crashes_test_() ->
     {timeout, 30, fun continue_multiple_crashes/0}.
 
@@ -115,6 +119,16 @@ option_validation_test_() ->
                    fuzzer:run(#{
                                 target => fuzzer_test_target,
                                 extra_args => ["-jobs=2"]
+                               })),
+     ?_assertError({invalid_option, {extra_args, <<"-fork=1">>}},
+                   fuzzer:run(#{
+                                target => fuzzer_test_target,
+                                extra_args => ["-fork=1"]
+                               })),
+     ?_assertError({invalid_option, {extra_args, <<"-timeout=5">>}},
+                   fuzzer:run(#{
+                                target => fuzzer_test_target,
+                                extra_args => [<<"-timeout=5">>]
                                })),
      ?_assertError({invalid_option, {feedback, {module, 123}}},
                    fuzzer:run(#{
@@ -324,6 +338,50 @@ continue_on_timeout() ->
         ?assertEqual(1, length(Crashes)),
         [Crash] = Crashes,
         ?assertMatch(#{crash_id := #{class := crash, reason := timeout}}, Crash),
+        {ok, Files} = file:list_dir(ArtifactDir),
+        ?assertEqual(1,
+                     length([ File
+                              || File <:- Files,
+                                 lists:prefix("crash-", File),
+                                 not lists:suffix(".report", File) ])),
+        ?assertEqual(1,
+                     length([ File
+                              || File <:- Files,
+                                 lists:suffix(".report", File) ]))
+    after
+        _ = file:del_dir_r(TestDir)
+    end.
+
+
+%% init/0 の例外をクラッシュとして残し、同じ BEAM で fuzzing を続ける。
+continue_on_init_failure() ->
+    TestDir = test_directory(),
+    CorpusDir = filename:join(TestDir, "corpus"),
+    ArtifactDir = filename:join(TestDir, "artifacts"),
+    try
+        ok = prepare_directories(CorpusDir, ArtifactDir),
+        ok = file:write_file(filename:join(CorpusDir, "seed"), <<0>>),
+        Result =
+            fuzzer:run(#{
+                         target => fuzzer_init_crash_target,
+                         runs => 4,
+                         max_length => 8,
+                         corpus => CorpusDir,
+                         artifacts => ArtifactDir,
+                         on_crash => continue
+                        }),
+        ?assertEqual(0, maps:get(exit_code, Result)),
+        Crashes = maps:get(crashes, Result),
+        ?assertEqual(1, length(Crashes)),
+        [Crash] = Crashes,
+        ?assertMatch(#{
+                       crash_id := #{
+                                     class := init_failed,
+                                     reason := init_boom,
+                                     frame := {fuzzer_init_crash_target, init, 0, _}
+                                    }
+                      },
+                     Crash),
         {ok, Files} = file:list_dir(ArtifactDir),
         ?assertEqual(1,
                      length([ File

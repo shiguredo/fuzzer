@@ -1,6 +1,6 @@
 %% 節単位の計測対象として使うサンプルモジュール。
 %%
-%% 関数節、case、receive、try、fun、maybe、receive after を一通り含む。
+%% 関数節、case、receive、try、fun、maybe、receive after、try after を一通り含む。
 %% if の計測は fuzzer_coverage_tests が実行時に生成したモジュールで確認する。
 %% テストはこのモジュールの abstract code を取り出し、計測用に書き換えて
 %% 別名でロードする。元のモジュール自体は書き換えない。
@@ -10,6 +10,7 @@
          case_clauses/1,
          receive_clauses/1,
          try_clauses/1,
+         try_after/0,
          fun_clauses/1,
          maybe_clauses/1,
          receive_after/0]).
@@ -68,6 +69,16 @@ try_clauses(Value) ->
             badarg;
         _:_ ->
             other_error
+    end.
+
+
+%% try の after 本体を持つ。after の値は返さない。
+-spec try_after() -> ok.
+try_after() ->
+    try
+        ok
+    after
+        _ = timeout
     end.
 
 

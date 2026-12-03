@@ -51,7 +51,7 @@ $ rebar3 fuzzer \
 | `--dict-modules <modules>` | 自動辞書の生成元に target と一緒に使うモジュール (カンマ区切り) |
 | `--on-crash <mode>` | `abort` / `continue`。既定値は `abort` |
 | `--repro <path>` | artifact を再実行する。fuzzing は行わない |
-| `--jobs <n>` | N 個の BEAM を並列起動し、終了後にコーパスと artifact をマージする。`--runs` が 1 以上必要 |
+| `--jobs <n>` | N 個の BEAM を並列起動し、終了後にコーパスと artifact をマージする。`--runs` または `--max-total-time` が 1 以上必要 |
 
 `--repro` は `--target` と一緒に指定します。
 
@@ -62,8 +62,8 @@ $ rebar3 fuzzer \
 ```
 
 `--jobs N` は N 個の BEAM を並列起動します。
-各ジョブは `corpus/job-N` と `artifacts/job-N` を使い、終了後にベースのコーパスと artifact へマージされます。
-`--jobs` は `--runs` が 1 以上の場合だけ使えます。
+各ジョブは既定の fuzz ディレクトリ直下の `jobs/job-N/` を使い、終了後にベースのコーパスと artifact へマージして作業ディレクトリを削除します。
+`--jobs` は `--runs` または `--max-total-time` が 1 以上の場合だけ使えます。
 `--workers` は未対応です。
 
 コーパスとクラッシュ入力の保存先も指定できます。

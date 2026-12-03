@@ -29,9 +29,9 @@ Erlang は libFuzzer が生成したバイナリーを受け取り、fuzz target
 - 同じ BEAM で同時に実行できる `fuzzer:run/1` は 1 件だけである。`jobs` / `workers` は `fuzzer:run/1` では未対応であり、並列実行には `rebar3_fuzzer --jobs` か別々の BEAM を使う。
 - `feedback` に指定したモジュールは、fuzzing 中に計測用コードへ置き換えられる。fuzzing 中にリロードしてはならない。`feedback` と `cover` は同時に指定できない。
 - `feedback` の対象モジュールは `+debug_info` 付きでコンパイルされている必要がある。`line` は native coverage が必要で、`clause` は parse transform を使う。
-- `on_crash` の既定値は `abort` である。`continue` では同じ BEAM で fuzzing を続け、`crash_id` で重複を除いたクラッシュを `crashes` に返す。タイムアウト時はワーカーを作り直す。タイムアウト以外でワーカーが落ちた場合は `continue` でも abort する。クラッシュを検出した場合、`rebar3_fuzzer` の終了コードは 0 にならない。
+- `on_crash` の既定値は `abort` である。`continue` では同じ BEAM で fuzzing を続け、`crash_id` で重複を除いたクラッシュを `crashes` に返す。タイムアウト時は、古いワーカーが終了してから新しいワーカーで続ける。タイムアウト以外でワーカーが落ちた場合は `continue` でも abort する。クラッシュを検出した場合、`rebar3_fuzzer` の終了コードは 0 にならない。
 - `auto_dict` の既定値は `true` である。target と feedback のモジュールのリテラルから辞書を自動生成し、`dict` の利用者辞書と 1 ファイルにまとめる。`dict_modules` で target 以外の生成元を追加できる。binary 内の型指定のない文字列は latin1 として扱う。
-- `init/0` は最初の入力の直前に呼ばれ、タイムアウトでワーカーを作り直すと新しいワーカーでも呼ばれる。名前付き ETS などを使う場合は冪等にする。タイムアウトで kill されたワーカーの `terminate/0` は呼ばれない。
+- `init/0` は最初の入力の直前に呼ばれ、タイムアウトでワーカーを作り直すと新しいワーカーでも呼ばれる。名前付き ETS などを使う場合は冪等にする。`init/0` の例外はクラッシュとして記録する。タイムアウトで kill されたワーカーの `terminate/0` は呼ばれない。
 
 ## バージョンの確認
 

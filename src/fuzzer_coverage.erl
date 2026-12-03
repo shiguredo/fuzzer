@@ -4,6 +4,7 @@
 %%
 %%   1. abstract code を走査し、関数・case・if・receive・try・fun・maybe の
 %%      すべての節の本体先頭へ fuzzer_coverage:hit/1 の呼び出しを挿入する。
+%%      receive と try の after 本体も、節ではないが分岐として計測する。
 %%   2. 挿入した呼び出しが更新するカウンターを atomics で保持し、入力ごとに
 %%      読み出して 0 に戻す。
 %%
@@ -69,6 +70,8 @@ instrument_node(Node) ->
             instrument_clause(Node);
         receive_expr ->
             instrument_receive_expr(Node);
+        try_expr ->
+            instrument_try_expr(Node);
         _ ->
             Node
     end.
@@ -104,6 +107,25 @@ instrument_receive_expr(Node) ->
                 erl_syntax:receive_expr(erl_syntax:receive_expr_clauses(Node),
                                         Timeout,
                                         [Hit | Action]),
+            erl_syntax:set_pos(New, Position)
+    end.
+
+
+%% try の after 本体は節ではないが、後始末の分岐を表すため同じように計測する。
+%% after のない try は節だけを計測する。
+-spec instrument_try_expr(erl_syntax:syntaxTree()) -> erl_syntax:syntaxTree().
+instrument_try_expr(Node) ->
+    case erl_syntax:try_expr_after(Node) of
+        [] ->
+            Node;
+        After ->
+            Position = erl_syntax:get_pos(Node),
+            Hit = hit_call(next_id(), body_position(After, Position)),
+            New =
+                erl_syntax:try_expr(erl_syntax:try_expr_body(Node),
+                                    erl_syntax:try_expr_clauses(Node),
+                                    erl_syntax:try_expr_handlers(Node),
+                                    [Hit | After]),
             erl_syntax:set_pos(New, Position)
     end.
 

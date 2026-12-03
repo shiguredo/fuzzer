@@ -33,7 +33,8 @@ struct fuzz_context {
   int continued;
   int timed_out;
   /* タイムアウト処理が終わるまでコールバックを待たせるためのフラグ。
-     reply も DOWN もこの間は無視する。 */
+     この間の reply は状態を変えず、DOWN は worker_down に記録するだけにする。
+     コールバックを起こすのは finish_timeout か abort_timeout である。 */
   int timing_out;
   /* 入力の合間にワーカーが落ちたことを記録する。次の入力で abort する。 */
   int worker_down;
@@ -130,8 +131,10 @@ static void context_down(ErlNifEnv* env,
     return;
   }
   if (context->timing_out) {
-    /* タイムアウト処理の最中なので、abort_timeout/1 にコールバックを
-       起こさせる。 */
+    /* コールバックは finish_timeout か abort_timeout が起こす。
+       ここで signal すると、古いワーカーがまだ動いている間に次の入力が始まる。
+       差し替え前の古いワーカーの DOWN は、pid を更新したときに捨てる。 */
+    context->worker_down = 1;
     enif_mutex_unlock(context->mutex);
     return;
   }
@@ -575,7 +578,13 @@ static ERL_NIF_TERM reply_nif(ErlNifEnv* env,
   enif_mutex_lock(context->mutex);
   if (!context->awaiting_reply || context->replied || context->timing_out ||
       context->generation != generation) {
+    int timing_out = context->timing_out;
     enif_mutex_unlock(context->mutex);
+    /* タイムアウト処理中の reply は、kill 前のワーカーが送った遅れである。
+       例外にするとワーカーが別の理由で落ち、タイムアウト処理と競合する。 */
+    if (timing_out) {
+      return enif_make_atom(env, "ok");
+    }
     return enif_raise_exception(env, enif_make_atom(env, "stale_reply"));
   }
   if (counters.size > active_feedback_size) {
@@ -641,17 +650,11 @@ static ERL_NIF_TERM timeout_nif(ErlNifEnv* env,
   /* この入力のタイムアウトを確定させる。replied はまだ立てない。
      条件変数はシグナルなしでも目覚めることがあるため、replied を先に立てると
      ワーカーの差し替えやレポートの書き込みが終わる前にコールバックが再開する。
-     timing_out の間は、古いワーカーの reply と DOWN を無視する。 */
+     timing_out の間に届いた reply は状態を変えずに受け取る。 */
   context->timing_out = 1;
   context->timed_out = 1;
   context->features = 0;
   enif_mutex_unlock(context->mutex);
-
-  if (!continue_mode) {
-    /* abort モードでは、呼び出し側がレポートを書いた後に
-       abort_timeout/1 でコールバックを起こす。 */
-    return enif_make_atom(env, "timeout");
-  }
 
   /* モニター操作は context の mutex を保持したまま行わない。
      古いワーカーの DOWN コールバックとのロック競合を避けるためである。 */
@@ -663,21 +666,21 @@ static ERL_NIF_TERM timeout_nif(ErlNifEnv* env,
   if (monitor_result != 0 || !enif_is_process_alive(env, &new_worker)) {
     context->crashed = 1;
     context->continued = 0;
-  } else {
-    context->worker = new_worker;
-    context->worker_monitor = new_monitor;
-    context->crashed = 0;
-    context->continued = 1;
-    context->worker_down = 0;
-  }
-  context->replied = 1;
-  context->timing_out = 0;
-  enif_cond_signal(context->condition);
-  enif_mutex_unlock(context->mutex);
-
-  if (monitor_result != 0) {
+    context->replied = 1;
+    context->timing_out = 0;
+    enif_cond_signal(context->condition);
+    enif_mutex_unlock(context->mutex);
     return enif_raise_exception(env, enif_make_atom(env, "worker_down"));
   }
+  context->worker = new_worker;
+  context->worker_monitor = new_monitor;
+  /* 差し替え前に記録した古いワーカーの DOWN は、ここでは無効にする。 */
+  context->worker_down = 0;
+  enif_mutex_unlock(context->mutex);
+  /* continue でも abort でも、ここではコールバックを起こさない。
+     呼び出し側が古いワーカーの終了とレポートの書き込みを終えてから
+     finish_timeout/1 または abort_timeout/1 を呼ぶ。 */
+  (void)continue_mode;
   return enif_make_atom(env, "timeout");
 }
 
@@ -701,6 +704,40 @@ static ERL_NIF_TERM abort_timeout_nif(ErlNifEnv* env,
     context->timing_out = 0;
     enif_cond_signal(context->condition);
   }
+  enif_mutex_unlock(context->mutex);
+  return enif_make_atom(env, "ok");
+}
+
+/* continue モードのタイムアウトで、古いワーカーの終了後にコールバックを起こす。
+   新しいワーカーが既に落ちていれば、継続せずクラッシュとして起こす。 */
+static ERL_NIF_TERM finish_timeout_nif(ErlNifEnv* env,
+                                       int argc,
+                                       const ERL_NIF_TERM argv[]) {
+  struct fuzz_context* context;
+  int worker_alive;
+
+  if (argc != 1 || !enif_get_resource(env, argv[0], context_resource_type,
+                                      (void**)&context)) {
+    return enif_make_badarg(env);
+  }
+
+  enif_mutex_lock(context->mutex);
+  if (!context->timing_out || !context->timed_out || context->replied) {
+    enif_mutex_unlock(context->mutex);
+    return enif_make_atom(env, "ok");
+  }
+  worker_alive = enif_is_process_alive(env, &context->worker);
+  if (context->worker_down || !worker_alive) {
+    context->crashed = 1;
+    context->continued = 0;
+    context->timed_out = 0;
+  } else {
+    context->crashed = 0;
+    context->continued = 1;
+  }
+  context->replied = 1;
+  context->timing_out = 0;
+  enif_cond_signal(context->condition);
   enif_mutex_unlock(context->mutex);
   return enif_make_atom(env, "ok");
 }
@@ -737,6 +774,7 @@ static ErlNifFunc nif_funcs[] = {
     {"run_nif", 3, run_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"reply", 4, reply_nif, 0},
     {"timeout", 4, timeout_nif, 0},
-    {"abort_timeout", 1, abort_timeout_nif, 0}};
+    {"abort_timeout", 1, abort_timeout_nif, 0},
+    {"finish_timeout", 1, finish_timeout_nif, 0}};
 
 ERL_NIF_INIT(fuzzer, nif_funcs, load, NULL, NULL, unload)

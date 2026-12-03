@@ -58,6 +58,10 @@ export_all_option_test_() ->
     {timeout, 30, fun export_all_option/0}.
 
 
+no_auto_import_option_test_() ->
+    {timeout, 30, fun no_auto_import_option/0}.
+
+
 line_feedback_finds_crash_test_() ->
     {timeout, 120, fun line_feedback_finds_crash/0}.
 
@@ -256,6 +260,48 @@ export_all_option() ->
     after
         _ = code:del_path(Dir),
         % teardown で元のコードへ戻した分の古いコードを先に破棄する。
+        _ = code:purge(Name),
+        _ = code:delete(Name),
+        _ = code:purge(Name),
+        _ = file:del_dir_r(Dir)
+    end.
+
+
+%% no_auto_import を再コンパイル後も残し、ローカル関数が BIF に置き換わらない
+%% ことを確認する。
+no_auto_import_option() ->
+    Dir = test_directory(),
+    Name = list_to_atom("fuzzer_feedback_no_auto_import_" ++
+                        integer_to_list(erlang:unique_integer([positive]))),
+    Source = filename:join(Dir, atom_to_list(Name) ++ ".erl"),
+    Body = lists:flatten(io_lib:format("-module(~p).~n"
+                                       "-compile({no_auto_import, [{size, 1}]}).~n"
+                                       "-export([check/1, size/1]).~n"
+                                       "check(Value) -> size(Value).~n"
+                                       "size(_Value) -> local.~n",
+                                       [Name])),
+    try
+        ok = filelib:ensure_dir(Source),
+        ok = file:write_file(Source, Body),
+        {ok, Name} = compile:file(Source, [{outdir, Dir}, debug_info, return_errors]),
+        true = code:add_patha(Dir),
+        {module, Name} = code:ensure_loaded(Name),
+        ?assertEqual(local, Name:check(1)),
+        lists:foreach(fun(Mode) ->
+                              State = fuzzer_feedback:setup(#{
+                                                              modules => [Name],
+                                                              mode => Mode
+                                                             }),
+                              try
+                                  ?assertEqual(local, Name:check(1))
+                              after
+                                  fuzzer_feedback:teardown(State)
+                              end,
+                              ?assertEqual(local, Name:check(1))
+                      end,
+                      [line, clause])
+    after
+        _ = code:del_path(Dir),
         _ = code:purge(Name),
         _ = code:delete(Name),
         _ = code:purge(Name),

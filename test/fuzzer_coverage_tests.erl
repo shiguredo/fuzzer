@@ -55,10 +55,11 @@ clause_instrumentation() ->
     %   case_clauses/1      関数節 1 + case 節 3
     %   receive_clauses/1   関数節 1 + receive 節 2 + after 本体 1
     %   try_clauses/1       関数節 1 + case 節 2 + of 節 1 + catch 節 2
+    %   try_after/0         関数節 1 + after 本体 1
     %   fun_clauses/1       関数節 1 + fun 節 2
     %   maybe_clauses/1     関数節 1 + maybe の else 節 2
     %   receive_after/0     関数節 1 + receive 節 1 + after 本体 1
-    ?assertEqual(25, Count),
+    ?assertEqual(27, Count),
     Name = instrumented_module_name(),
     ok = load_instrumented(Name, Instrumented),
     {ok, Ref} = fuzzer_coverage:init(Count),
@@ -90,6 +91,10 @@ clause_instrumentation() ->
         ?assertEqual(3, length(TryOf)),
         ?assertEqual(3, length(TryCatch)),
         ?assertNotEqual(TryOf, TryCatch),
+
+        % try の after 本体が関数節と合わせて 2 個立つ。
+        TryAfter = nonzero(Name, Ref, Count, try_after, []),
+        ?assertEqual(2, length(TryAfter)),
 
         % fun の節の選択が区別できる。
         FunOne = nonzero(Name, Ref, Count, fun_clauses, [1]),

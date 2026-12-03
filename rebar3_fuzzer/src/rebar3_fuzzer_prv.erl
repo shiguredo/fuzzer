@@ -74,7 +74,8 @@ format_error({fuzzer_exit, Status}) ->
 format_error({invalid_option, Key, Value}) ->
     io_lib:format("Invalid option ~p: ~p", [Key, Value]);
 format_error({invalid_jobs, Jobs}) ->
-    io_lib:format("Jobs must be greater than zero, and runs must be positive: ~p", [Jobs]);
+    io_lib:format("Jobs must be greater than zero, and runs or max_total_time must be positive: ~p",
+                  [Jobs]);
 format_error({invalid_feedback, Value}) ->
     io_lib:format("Invalid feedback module: ~p", [Value]);
 format_error({invalid_feedback_mode, Value}) ->
@@ -181,7 +182,7 @@ parse_fuzz_options(State, Arguments, Config, Target) ->
         DictModules = dict_modules_value(Arguments, Config),
         ok ?= validate_dict_modules(DictModules),
         Jobs = option_value(jobs, Arguments, Config, 1),
-        ok ?= validate_jobs(Jobs, Runs),
+        ok ?= validate_jobs(Jobs, Runs, MaxTotalTime),
         {ok, #{
                target => list_to_atom(Target),
                runs => Runs,
@@ -265,13 +266,16 @@ validate_optional_non_neg_integer(Key, Value) ->
     {error, {invalid_option, Key, Value}}.
 
 
--spec validate_jobs(term(), term()) -> ok | {error, {invalid_jobs, term()}}.
-validate_jobs(Jobs, _Runs) when is_integer(Jobs), Jobs =:= 1 ->
+-spec validate_jobs(term(), term(), term()) -> ok | {error, {invalid_jobs, term()}}.
+validate_jobs(Jobs, _Runs, _MaxTotalTime) when is_integer(Jobs), Jobs =:= 1 ->
     ok;
-validate_jobs(Jobs, Runs)
+validate_jobs(Jobs, Runs, _MaxTotalTime)
   when is_integer(Jobs), Jobs > 1, is_integer(Runs), Runs > 0 ->
     ok;
-validate_jobs(Jobs, _Runs) ->
+validate_jobs(Jobs, _Runs, MaxTotalTime)
+  when is_integer(Jobs), Jobs > 1, is_integer(MaxTotalTime), MaxTotalTime > 0 ->
+    ok;
+validate_jobs(Jobs, _Runs, _MaxTotalTime) ->
     {error, {invalid_jobs, Jobs}}.
 
 
@@ -578,6 +582,122 @@ ensure_directory(Path) ->
     end.
 
 
+-spec remove_directory(file:filename_all()) -> ok | {error, term()}.
+remove_directory(Path) ->
+    case file:del_dir_r(Path) of
+        ok ->
+            ok;
+        {error, enoent} ->
+            ok;
+        {error, Reason} ->
+            {error, {directory_error, Path, Reason}}
+    end.
+
+
+%% 以前の実装がコーパスや artifact の直下に残した job-N を、親へ集めてから消す。
+%%
+%% libFuzzer はディレクトリを再帰的に読む。残したままだと、親から消した入力が
+%% job-N から再び読まれ、同じ内容がディレクトリの数だけ増える。
+-spec absorb_legacy_jobs(string()) -> ok | {error, term()}.
+absorb_legacy_jobs(Directory) ->
+    case file:list_dir(Directory) of
+        {ok, Names} ->
+            absorb_legacy_names(Directory, Names);
+        {error, enoent} ->
+            ok;
+        {error, Reason} ->
+            {error, {directory_error, Directory, Reason}}
+    end.
+
+
+-spec absorb_legacy_names(string(), [string()]) -> ok | {error, term()}.
+absorb_legacy_names(_Directory, []) ->
+    ok;
+absorb_legacy_names(Directory, [Name | Rest]) ->
+    maybe
+        ok ?= absorb_legacy_name(Directory, Name),
+        absorb_legacy_names(Directory, Rest)
+    end.
+
+
+-spec absorb_legacy_name(string(), string()) -> ok | {error, term()}.
+absorb_legacy_name(Directory, Name) ->
+    case job_directory_name(Name) of
+        ok ->
+            Path = filename:join(Directory, Name),
+            case filelib:is_dir(Path) of
+                true ->
+                    maybe
+                        ok ?= merge_directory(Directory, Path),
+                        remove_directory(Path)
+                    end;
+                false ->
+                    ok
+            end;
+        error ->
+            ok
+    end.
+
+
+%% コーパスの外に残った作業ディレクトリを、ベースへ集めてから消す。
+%%
+%% 前回の並列実行がマージ前に落ちたとき、ここにだけある入力を失わないため。
+-spec absorb_external_jobs(string(), string(), string()) -> ok | {error, term()}.
+absorb_external_jobs(JobRoot, Corpus, Artifacts) ->
+    case file:list_dir(JobRoot) of
+        {error, enoent} ->
+            ok;
+        {error, Reason} ->
+            {error, {directory_error, JobRoot, Reason}};
+        {ok, Names} ->
+            maybe
+                ok ?= absorb_external_names(Names, JobRoot, Corpus, Artifacts),
+                remove_directory(JobRoot)
+            end
+    end.
+
+
+-spec absorb_external_names([string()], string(), string(), string()) ->
+          ok | {error, term()}.
+absorb_external_names([], _JobRoot, _Corpus, _Artifacts) ->
+    ok;
+absorb_external_names([Name | Rest], JobRoot, Corpus, Artifacts) ->
+    maybe
+        ok ?= absorb_external_name(JobRoot, Name, Corpus, Artifacts),
+        absorb_external_names(Rest, JobRoot, Corpus, Artifacts)
+    end.
+
+
+-spec absorb_external_name(string(), string(), string(), string()) ->
+          ok | {error, term()}.
+absorb_external_name(JobRoot, Name, Corpus, Artifacts) ->
+    case job_directory_name(Name) of
+        ok ->
+            JobCorpus = filename:join([JobRoot, Name, "corpus"]),
+            JobArtifacts = filename:join([JobRoot, Name, "artifacts"]),
+            maybe
+                ok ?= merge_directory(Corpus, JobCorpus),
+                ok ?= merge_directory(Artifacts, JobArtifacts),
+                ok
+            end;
+        error ->
+            ok
+    end.
+
+
+%% job- の後ろが数字だけのディレクトリ名かどうかを返す。
+-spec job_directory_name(string()) -> ok | error.
+job_directory_name("job-" ++ Rest) when Rest =/= [] ->
+    case lists:all(fun(Character) -> Character >= $0 andalso Character =< $9 end, Rest) of
+        true ->
+            ok;
+        false ->
+            error
+    end;
+job_directory_name(_Name) ->
+    error.
+
+
 -spec build_nif(rebar_state:t(), rebar_app_info:t()) -> ok | {error, term()}.
 build_nif(State, FuzzerApp) ->
     RootDir = rebar_dir:root_dir(State),
@@ -610,6 +730,32 @@ run_make(SourceDir, NifPath) ->
 
 -spec run_fuzzer(rebar_state:t(), map()) -> ok | {error, term()}.
 run_fuzzer(State, Options) ->
+    case recover_job_outputs(State, Options) of
+        ok ->
+            dispatch_fuzzer(State, Options);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+
+%% 再現モードにはコーパスがないので、ジョブディレクトリの回収はしない。
+-spec recover_job_outputs(rebar_state:t(), map()) -> ok | {error, term()}.
+recover_job_outputs(_State, #{repro := _Path}) ->
+    ok;
+recover_job_outputs(State, Options) ->
+    Corpus = maps:get(corpus, Options),
+    Artifacts = maps:get(artifacts, Options),
+    JobRoot = job_root(State, Options),
+    maybe
+        ok ?= absorb_legacy_jobs(Corpus),
+        ok ?= absorb_legacy_jobs(Artifacts),
+        ok ?= absorb_external_jobs(JobRoot, Corpus, Artifacts),
+        ok
+    end.
+
+
+-spec dispatch_fuzzer(rebar_state:t(), map()) -> ok | {error, term()}.
+dispatch_fuzzer(State, Options) ->
     case maps:get(jobs, Options, 1) of
         1 ->
             run_single(State, maps:remove(jobs, Options));
@@ -630,6 +776,9 @@ run_single(State, Options) ->
 
 
 %% 複数ジョブを並列実行し、終了後にコーパスと artifact をマージする。
+%%
+%% 作業ディレクトリはコーパスの外に作る。libFuzzer はコーパスを再帰的に読むため、
+%% 中に残すと次回の実行が job-* 配下の入力まで読み、消した入力が戻る。
 -spec run_jobs(rebar_state:t(), map(), pos_integer()) -> ok | {error, term()}.
 run_jobs(State, Options, Jobs) ->
     case os:find_executable("erl") of
@@ -638,10 +787,12 @@ run_jobs(State, Options, Jobs) ->
         Erl ->
             maybe
                 RootDir = rebar_dir:root_dir(State),
-                {ok, JobDirs} ?= prepare_jobs(Options, Jobs),
+                JobRoot = job_root(State, Options),
+                {ok, JobDirs} ?= prepare_jobs(Options, Jobs, JobRoot),
                 Results =
                     run_jobs_parallel(Erl, code_paths(State), Options, JobDirs, RootDir),
                 ok ?= merge_jobs(Options, JobDirs),
+                ok ?= remove_directory(JobRoot),
                 case lists:search(fun({_Index, Status}) -> Status =/= 0 end,
                                   Results) of
                     {value, {_Index, Status}} ->
@@ -653,31 +804,46 @@ run_jobs(State, Options, Jobs) ->
     end.
 
 
+%% ジョブの作業ディレクトリを、既定の fuzz ディレクトリ直下に置く。
+%%
+%% 利用者が --corpus で別の場所を指定しても、その中には作らない。
+-spec job_root(rebar_state:t(), map()) -> string().
+job_root(State, Options) ->
+    Target = atom_to_list(maps:get(target, Options)),
+    {Corpus, _Artifacts} = default_directories(State, Target),
+    filename:join(filename:dirname(Corpus), "jobs").
+
+
 %% ジョブごとのコーパスと artifact ディレクトリーを用意し、シードを複製する。
--spec prepare_jobs(map(), pos_integer()) ->
+-spec prepare_jobs(map(), pos_integer(), string()) ->
           {ok, [{pos_integer(), string(), string()}]} | {error, term()}.
-prepare_jobs(Options, Jobs) ->
+prepare_jobs(Options, Jobs, JobRoot) ->
     BaseCorpus = maps:get(corpus, Options),
     BaseArtifacts = maps:get(artifacts, Options),
-    prepare_jobs(BaseCorpus, BaseArtifacts, lists:seq(1, Jobs), []).
+    prepare_job_indexes(BaseCorpus, BaseArtifacts, JobRoot, lists:seq(1, Jobs), []).
 
 
--spec prepare_jobs(string(), string(), [pos_integer()], [{pos_integer(), string(), string()}]) ->
+-spec prepare_job_indexes(string(),
+                          string(),
+                          string(),
+                          [pos_integer()],
+                          [{pos_integer(), string(), string()}]) ->
           {ok, [{pos_integer(), string(), string()}]} | {error, term()}.
-prepare_jobs(_BaseCorpus, _BaseArtifacts, [], Acc) ->
+prepare_job_indexes(_BaseCorpus, _BaseArtifacts, _JobRoot, [], Acc) ->
     {ok, lists:reverse(Acc)};
-prepare_jobs(BaseCorpus, BaseArtifacts, [Index | Rest], Acc) ->
+prepare_job_indexes(BaseCorpus, BaseArtifacts, JobRoot, [Index | Rest], Acc) ->
     Name = "job-" ++ integer_to_list(Index),
-    JobCorpus = filename:join(BaseCorpus, Name),
-    JobArtifacts = filename:join(BaseArtifacts, Name),
+    JobCorpus = filename:join([JobRoot, Name, "corpus"]),
+    JobArtifacts = filename:join([JobRoot, Name, "artifacts"]),
     maybe
         ok ?= ensure_directory(JobCorpus),
         ok ?= ensure_directory(JobArtifacts),
         ok ?= copy_seed_corpus(BaseCorpus, JobCorpus),
-        prepare_jobs(BaseCorpus,
-                     BaseArtifacts,
-                     Rest,
-                     [{Index, JobCorpus, JobArtifacts} | Acc])
+        prepare_job_indexes(BaseCorpus,
+                            BaseArtifacts,
+                            JobRoot,
+                            Rest,
+                            [{Index, JobCorpus, JobArtifacts} | Acc])
     end.
 
 
@@ -747,31 +913,76 @@ copy_new_file(Source, Destination) ->
 run_jobs_parallel(Erl, CodePaths, Options, JobDirs, RootDir) ->
     Parent = self(),
     Workers =
-        [ spawn(fun() ->
-                        JobOptions =
-                            maps:remove(jobs,
-                                        Options#{
-                                          corpus => JobCorpus,
-                                          artifacts => JobArtifacts
-                                         }),
-                        Result =
-                            try
-                                run_command(Erl, CodePaths, JobOptions, RootDir)
-                            catch
-                                _:_ ->
-                                    {error, job_crashed}
-                            end,
-                        Parent ! {job_done, Index, Result}
-                end)
+        [ spawn_job(Parent, Erl, CodePaths, Options, RootDir, Index, JobCorpus, JobArtifacts)
           || {Index, JobCorpus, JobArtifacts} <:- JobDirs ],
-    [ receive
-          {job_done, Index, Result} ->
-              {Index, job_status(Result)}
-      after
-          3600000 ->
-              {Index, 1}
-      end
-      || {Index, _Pid} <:- lists:zip([ I || {I, _C, _A} <:- JobDirs ], Workers) ].
+    collect_jobs(Workers).
+
+
+%% ジョブを 1 個起動し、終了通知を受け取るための pid とモニターを返す。
+-spec spawn_job(pid(),
+                string(),
+                [string()],
+                map(),
+                string(),
+                pos_integer(),
+                string(),
+                string()) ->
+          {pos_integer(), pid(), reference()}.
+spawn_job(Parent, Erl, CodePaths, Options, RootDir, Index, JobCorpus, JobArtifacts) ->
+    {Pid, Monitor} =
+        spawn_monitor(fun() ->
+                              JobOptions =
+                                  maps:remove(jobs,
+                                              Options#{
+                                                corpus => JobCorpus,
+                                                artifacts => JobArtifacts
+                                               }),
+                              Result = run_job(Erl, CodePaths, JobOptions, RootDir),
+                              Parent ! {job_done, Index, Result}
+                      end),
+    {Index, Pid, Monitor}.
+
+
+-spec run_job(string(), [string()], map(), string()) -> ok | {error, term()}.
+run_job(Erl, CodePaths, Options, RootDir) ->
+    try
+        run_command(Erl, CodePaths, Options, RootDir)
+    catch
+        _Class:_Reason ->
+            {error, job_crashed}
+    end.
+
+
+%% 起動した順にジョブの終了を待つ。制限時間で打ち切ると、まだ書いている
+%% コーパスをマージしてしまう。
+-spec collect_jobs([{pos_integer(), pid(), reference()}]) -> [{pos_integer(), integer()}].
+collect_jobs([]) ->
+    [];
+collect_jobs([{Index, Pid, Monitor} | Rest]) ->
+    Status = collect_job(Index, Pid, Monitor),
+    [Status | collect_jobs(Rest)].
+
+
+-spec collect_job(pos_integer(), pid(), reference()) -> {pos_integer(), integer()}.
+collect_job(Index, Pid, Monitor) ->
+    receive
+        {job_done, Index, Result} ->
+            erlang:demonitor(Monitor, [flush]),
+            {Index, job_status(Result)};
+        {'DOWN', Monitor, process, Pid, _Reason} ->
+            collect_job_down(Index)
+    end.
+
+
+-spec collect_job_down(pos_integer()) -> {pos_integer(), integer()}.
+collect_job_down(Index) ->
+    receive
+        {job_done, Index, Result} ->
+            {Index, job_status(Result)}
+    after
+        0 ->
+            {Index, 1}
+    end.
 
 
 -spec job_status(ok | {error, term()}) -> integer().
@@ -888,10 +1099,60 @@ validate_max_length_test_() ->
 
 
 validate_jobs_test_() ->
-    [?_assertEqual(ok, validate_jobs(1, 0)),
-     ?_assertEqual(ok, validate_jobs(2, 100)),
-     ?_assertMatch({error, {invalid_jobs, 2}}, validate_jobs(2, 0)),
-     ?_assertMatch({error, {invalid_jobs, 0}}, validate_jobs(0, 100))].
+    [?_assertEqual(ok, validate_jobs(1, 0, undefined)),
+     ?_assertEqual(ok, validate_jobs(2, 100, undefined)),
+     ?_assertEqual(ok, validate_jobs(2, 0, 30)),
+     ?_assertMatch({error, {invalid_jobs, 2}}, validate_jobs(2, 0, undefined)),
+     ?_assertMatch({error, {invalid_jobs, 2}}, validate_jobs(2, 0, 0)),
+     ?_assertMatch({error, {invalid_jobs, 0}}, validate_jobs(0, 100, undefined))].
+
+
+legacy_job_directory_test() ->
+    % コーパス直下の job-N は親へ集めてから消す。通常ファイルは残す。
+    Root =
+        filename:join(["_build",
+                       "fuzzer_jobs_test",
+                       integer_to_list(erlang:unique_integer([positive]))]),
+    Corpus = filename:join(Root, "corpus"),
+    Job = filename:join(Corpus, "job-1"),
+    try
+        ok = filelib:ensure_dir(filename:join(Job, "seed")),
+        ok = file:write_file(filename:join(Job, "seed"), <<"abc">>),
+        ok = file:write_file(filename:join(Corpus, "kept"), <<"base">>),
+        ok = absorb_legacy_jobs(Corpus),
+        ?assertEqual({ok, <<"abc">>}, file:read_file(filename:join(Corpus, "seed"))),
+        ?assertEqual({ok, <<"base">>}, file:read_file(filename:join(Corpus, "kept"))),
+        ?assertEqual(false, filelib:is_dir(Job))
+    after
+        _ = file:del_dir_r(Root)
+    end.
+
+
+external_job_directory_test() ->
+    % コーパスの外に残った作業ディレクトリも、ベースへ集めてから消す。
+    Root =
+        filename:join(["_build",
+                       "fuzzer_jobs_test",
+                       integer_to_list(erlang:unique_integer([positive]))]),
+    Corpus = filename:join(Root, "corpus"),
+    Artifacts = filename:join(Root, "artifacts"),
+    JobRoot = filename:join(Root, "jobs"),
+    JobCorpus = filename:join([JobRoot, "job-1", "corpus"]),
+    JobArtifacts = filename:join([JobRoot, "job-1", "artifacts"]),
+    try
+        ok = filelib:ensure_dir(filename:join(Corpus, "keep")),
+        ok = filelib:ensure_dir(filename:join(Artifacts, "keep")),
+        ok = filelib:ensure_dir(filename:join(JobCorpus, "unit")),
+        ok = filelib:ensure_dir(filename:join(JobArtifacts, "crash")),
+        ok = file:write_file(filename:join(JobCorpus, "unit"), <<"from-job">>),
+        ok = file:write_file(filename:join(JobArtifacts, "crash"), <<"boom">>),
+        ok = absorb_external_jobs(JobRoot, Corpus, Artifacts),
+        ?assertEqual({ok, <<"from-job">>}, file:read_file(filename:join(Corpus, "unit"))),
+        ?assertEqual({ok, <<"boom">>}, file:read_file(filename:join(Artifacts, "crash"))),
+        ?assertEqual(false, filelib:is_dir(JobRoot))
+    after
+        _ = file:del_dir_r(Root)
+    end.
 
 
 validate_optional_pos_integer_test_() ->

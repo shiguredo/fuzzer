@@ -38,8 +38,16 @@ id(Class, Reason, Stacktrace) ->
 %% クラッシュレポートからクラッシュ識別子を作る。
 %%
 %% 例外のレポートは reason が {Class, Reason}、stacktrace が入っている。
+%% init/0 と reset/0 の失敗は {init_failed | reset_failed, Class, Reason} で、
+%% 内側の例外とフレームを使って場所ごとに区別する。
 %% それ以外のクラッシュ (timeout、feedback_failure など) は理由のタグだけを使う。
 -spec id_from_report(map()) -> crash_id().
+id_from_report(#{reason := {init_failed, Class, Reason}, stacktrace := Stacktrace})
+  when Class =:= error; Class =:= exit; Class =:= throw ->
+    callback_crash_id(init_failed, Class, Reason, Stacktrace);
+id_from_report(#{reason := {reset_failed, Class, Reason}, stacktrace := Stacktrace})
+  when Class =:= error; Class =:= exit; Class =:= throw ->
+    callback_crash_id(reset_failed, Class, Reason, Stacktrace);
 id_from_report(#{reason := {Class, Reason}, stacktrace := Stacktrace})
   when Class =:= error; Class =:= exit; Class =:= throw ->
     id(Class, Reason, Stacktrace);
@@ -50,6 +58,15 @@ id_from_report(#{reason := Reason}) ->
       reason_arity => undefined,
       frame => undefined
      }.
+
+
+%% init/0 または reset/0 の失敗を、内側の例外と同じ粒度の識別子にする。
+%%
+%% class だけコールバック名に置き換え、evaluate/1 の同じ例外と混ぜない。
+-spec callback_crash_id(init_failed | reset_failed, atom(), term(), [term()]) -> crash_id().
+callback_crash_id(Tag, Class, Reason, Stacktrace) ->
+    Id = id(Class, Reason, Stacktrace),
+    Id#{class => Tag}.
 
 
 %% 例外の理由から、値に依存しないタグを取り出す。

@@ -81,3 +81,30 @@ report_test() ->
     InvalidId =
         fuzzer_crash:id_from_report(#{reason => {invalid_features, 1 bsl 64}}),
     ?assertMatch(#{class := crash, reason := invalid_features}, InvalidId).
+
+
+callback_failure_distinguishes_test() ->
+    % init/0 と reset/0 の失敗は、内側の例外の位置で別のクラッシュにする。
+    Stack1 = [{target, reset, 0, [{file, "target.erl"}, {line, 10}]}],
+    Stack2 = [{target, reset, 0, [{file, "target.erl"}, {line, 20}]}],
+    Reset1 =
+        fuzzer_crash:id_from_report(#{
+                                      reason => {reset_failed, error, badarg},
+                                      stacktrace => Stack1
+                                     }),
+    Reset2 =
+        fuzzer_crash:id_from_report(#{
+                                      reason => {reset_failed, error, badarg},
+                                      stacktrace => Stack2
+                                     }),
+    ?assertNotEqual(Reset1, Reset2),
+    ?assertEqual(reset_failed, maps:get(class, Reset1)),
+    ?assertEqual(badarg, maps:get(reason, Reset1)),
+    ?assertEqual({target, reset, 0, 10}, maps:get(frame, Reset1)),
+    Init =
+        fuzzer_crash:id_from_report(#{
+                                      reason => {init_failed, error, init_boom},
+                                      stacktrace => Stack1
+                                     }),
+    ?assertEqual(init_failed, maps:get(class, Init)),
+    ?assertNotEqual(Reset1, Init).
